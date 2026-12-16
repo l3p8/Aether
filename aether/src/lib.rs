@@ -1,8 +1,6 @@
 pub mod account;
 pub mod aethernoize;
 pub mod api;
-pub mod bridges;
-mod carrier;
 pub mod cli;
 pub mod config;
 pub mod consts;
@@ -25,7 +23,6 @@ pub mod opener;
 pub mod prober;
 mod prompt;
 mod provision;
-pub mod psiphon;
 pub mod quic;
 mod relay;
 pub mod routing;
@@ -36,7 +33,6 @@ pub mod socks;
 pub mod stats;
 pub mod sysprofile;
 pub mod tls;
-pub mod tor;
 pub mod tunnelping;
 pub mod upstream;
 pub mod wg_prober;
@@ -45,9 +41,6 @@ pub mod zerotrust;
 
 use std::net::SocketAddr;
 
-use crate::carrier::{
-    carrier_upstream, until_core_end, watch_chain, CARRYING_THE_TUNNEL, INSIDE_THE_TUNNEL,
-};
 use crate::error::{AetherError, Result};
 use crate::modes::endpoints::{mim_endpoints_from_env, wiw_endpoints_from_env};
 use crate::modes::gool::{gool_classic, run_gool};
@@ -127,22 +120,8 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         _ => "127.0.0.1:1819".parse().unwrap(),
     };
 
-    let (core_end, core_ended) = tokio::sync::mpsc::unbounded_channel::<AetherError>();
+    let (core_end, mut core_ended) = tokio::sync::mpsc::unbounded_channel::<AetherError>();
     let listeners = Listeners::bind(listen, core_end.clone()).await?;
-
-    if tor::mode() == tor::Mode::Only {
-        let state = tor::state_dir(&base_config);
-        return tor::run_only(listeners.into_socks(), listen, state).await;
-    }
-
-    if psiphon::mode() == psiphon::Mode::Only {
-        let state = psiphon::state_dir(&base_config);
-        return psiphon::run_only(listeners.into_socks(), listen, state).await;
-    }
-
-    if tor::mode() == tor::Mode::Reverse && psiphon::mode() == psiphon::Mode::Reverse {
-        return Err(AetherError::from(crate::cli::CliError::TwoTunnelCarriers));
-    }
 
     let pinned_wiw = wiw_endpoints_from_env()?;
     let pinned_mim = mim_endpoints_from_env()?;
@@ -153,16 +132,6 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
             Some(protocol) => protocol,
             None => select_protocol(&base_config).await,
         };
-
-    if tor::mode() == tor::Mode::Only {
-        let state = tor::state_dir(&base_config);
-        return tor::run_only(listeners.into_socks(), listen, state).await;
-    }
-
-    if psiphon::mode() == psiphon::Mode::Only {
-        let state = psiphon::state_dir(&base_config);
-        return psiphon::run_only(listeners.into_socks(), listen, state).await;
-    }
 
     if protocol != Protocol::WarpInWarp && !pinned_wiw.is_empty() {
         log::warn!(
@@ -190,77 +159,6 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         !needs_udp_to_warp(protocol, gool_classic()),
     )?;
 
-    let mut tor_and_psiphon = TaskGuard::new();
-    let held = crate::socks::dialable(listeners.socks.local_addr().unwrap_or(listen));
-    match tor::mode() {
-        tor::Mode::Chain => {
-            let through = held;
-            let state = tor::state_dir(&base_config);
-            let chain = tokio::spawn(tor::run_chain(through, state));
-            watch_chain(
-                "tor",
-                INSIDE_THE_TUNNEL,
-                chain,
-                core_end.clone(),
-                &mut tor_and_psiphon,
-            );
-        }
-        tor::Mode::Reverse => {
-            if needs_udp_to_warp(protocol, gool_classic()) {
-                return Err(AetherError::from(crate::cli::CliError::UdpOverTor(
-                    protocol.label().to_string(),
-                )));
-            }
-
-            let (socks, carrier) = tor::start_reverse(tor::state_dir(&base_config)).await?;
-            watch_chain(
-                "tor",
-                CARRYING_THE_TUNNEL,
-                carrier,
-                core_end.clone(),
-                &mut tor_and_psiphon,
-            );
-            crate::settings::set("AETHER_UPSTREAM", carrier_upstream("tor", socks)?);
-            crate::settings::set("AETHER_MASQUE_HTTP2", "1");
-            log::info!("[+] the tunnel is dialled through tor on the http/2 carrier");
-        }
-        tor::Mode::Only | tor::Mode::Off => {}
-    }
-
-    match psiphon::mode() {
-        psiphon::Mode::Chain => {
-            let through = held;
-            let state = psiphon::state_dir(&base_config);
-            let chain = tokio::spawn(psiphon::run_chain(through, state));
-            watch_chain(
-                "psiphon",
-                INSIDE_THE_TUNNEL,
-                chain,
-                core_end.clone(),
-                &mut tor_and_psiphon,
-            );
-        }
-        psiphon::Mode::Reverse => {
-            if needs_udp_to_warp(protocol, gool_classic()) {
-                return Err(AetherError::from(crate::cli::CliError::UdpOverPsiphon(
-                    protocol.label().to_string(),
-                )));
-            }
-
-            let (socks, carrier) = psiphon::start_reverse(psiphon::state_dir(&base_config)).await?;
-            watch_chain(
-                "psiphon",
-                CARRYING_THE_TUNNEL,
-                carrier,
-                core_end.clone(),
-                &mut tor_and_psiphon,
-            );
-            crate::settings::set("AETHER_UPSTREAM", carrier_upstream("psiphon", socks)?);
-            crate::settings::set("AETHER_MASQUE_HTTP2", "1");
-            log::info!("[+] the tunnel is dialled through psiphon on the http/2 carrier");
-        }
-        psiphon::Mode::Only | psiphon::Mode::Off => {}
-    }
     drop(core_end);
 
     let session = async {
@@ -337,5 +235,9 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
             }
         }
     };
-    until_core_end(session, core_ended).await
+    // A listener the core holds ends: its reason ends the session.
+    tokio::select! {
+        result = session => result,
+        Some(e) = core_ended.recv() => Err(e),
+    }
 }

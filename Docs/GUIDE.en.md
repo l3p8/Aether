@@ -40,7 +40,7 @@ Run `./aether help` (or `--help`) to see the full list — every flag, every env
 --turbo/--balanced/--thorough/--stealth/--ironclad  shortcuts for --scan
 --noize <profile>         obfuscation profile
 --h2, --http2             use HTTP/2 instead of HTTP/3 for MASQUE
---handshake-via <CC|url>  make the HTTP/3 handshake abroad, then move the connection here: a foreign exit at full speed
+--handshake-via <url>     make the HTTP/3 handshake abroad, then move the connection here: a foreign exit at full speed
 --opener <what>           what opens an HTTP/3 flow: auto (default), stun, quic-v2 or off
 --fragment                fragment the TLS ClientHello (MASQUE over HTTP/2, and the WARP API calls)
 --quick-reconnect         skip the prompt, always reuse the last working gateway
@@ -247,7 +247,7 @@ Every prompt has a variable equivalent. If you set a variable beforehand, Aether
 - `AETHER_WG_CONFIG` and `AETHER_MASQUE_CONFIG` (`--wg-config`, `--masque-config`) — the config path specific to each protocol.
 - `AETHER_WG_ENDPOINT_COOLDOWN_SECS` — how long an endpoint is excluded from rescans once its tunnel ended twice in a row, each time within five minutes of starting; a tunnel that stayed up longer does not count. Default `300`.
 - `AETHER_TLS_GROUPS` (`--tls-groups`) — override the TLS key-share groups advertised in the handshake. Default mimics Chrome (`P-256:X25519:P-384`).
-- `AETHER_HANDSHAKE_VIA` (`--handshake-via`) — a two-letter region, such as `DE`, or a `socks5://` or `http://` proxy. The HTTP/3 handshake goes through a helper there and the connection then moves to your own line, so the exit stays abroad while the traffic goes direct. A region starts Psiphon for the handshake.
+- `AETHER_HANDSHAKE_VIA` (`--handshake-via`) — a `socks5://` or `http://` proxy URL. The HTTP/3 handshake goes through a helper there and the connection then moves to your own line, so the exit stays abroad while the traffic goes direct.
 - `AETHER_OPENER` (`--opener`) — what opens an HTTP/3 flow. `auto`, the default, sends a STUN request and then a QUIC v2 packet; `stun` and `quic-v2` send that one alone, `off` neither.
 - `AETHER_MASQUE_SNI` (`--masque-sni`) — the server names the MASQUE handshakes (HTTP/3 and HTTP/2) put in their ClientHello: one name to always send it, a comma-separated list to pick from, or `auto`, the default: `www.cloudflare.com` first, then a few other names. A scan tries about one gateway in four with another name of the list, or with another opener; when only those gateways answer, the run moves to what they answered and keeps it in the last-connection file for the next start. The WARP client sends `consumer-masque.cloudflareclient.com`. Only the TLS name changes; the HTTP host (`:authority`) stays `cloudflareaccess.com`.
 
@@ -291,10 +291,10 @@ AETHER_PROTOCOL=gool AETHER_SOCKS=127.0.0.1:1080 ./target/release/aether
 ./target/release/aether --gool --nat64 GB
 ```
 
-### An exit in Germany, with the traffic going direct
+### An exit abroad, with the traffic going direct
 
 ```
-./target/release/aether --h3 --handshake-via DE
+./target/release/aether --h3 --handshake-via socks5://proxy.example:1080
 ```
 
 ### The classic gool on addresses a friend told you about, with no scan at all

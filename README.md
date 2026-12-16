@@ -18,7 +18,7 @@ Unlike traditional VPN clients, Aether is built for environments where Deep Pack
 - Automatic endpoint discovery, with end-to-end data-plane validation so a gateway is only trusted once it actually passes traffic, not just once it answers the handshake
 - MASQUE (HTTP/3 & HTTP/2), with optional TLS ClientHello fragmentation on HTTP/2
 - HTTP/3 flows that open like a call, with a STUN request, so networks that cut off UDP they do not recognise let the tunnel through
-- A foreign exit at full speed (`--handshake-via DE`): the handshake goes through a helper abroad, then the connection moves to your own line
+- A foreign exit at full speed (`--handshake-via socks5://proxy.example:1080`): the handshake goes through a helper abroad, then the connection moves to your own line
 - WireGuard support
 - WireGuard over MASQUE (`--gool`), a WireGuard tunnel inside a MASQUE one that exits abroad through a public NAT64
 - Nested WireGuard mode (`--gool-classic`), with both hops discovered by the scan or given by hand
@@ -26,7 +26,6 @@ Unlike traditional VPN clients, Aether is built for environments where Deep Pack
 - Traffic obfuscation
 - Routing rules by domain, address, or port, matched from the TLS server name so they keep working behind a tun front end
 - Upstream proxy support, so Aether can dial out through another VPN or proxy already running on the machine
-- Optional Tor exit (`--tor`), with Tor carried inside the tunnel, so the exit address is a Tor exit
 - Automatic reconnection, and quick-reconnect to your last known-good gateway to skip rescanning
 - Local SOCKS5 proxy
 - Command-line flags, environment variables, or interactive prompts — your choice
@@ -218,24 +217,6 @@ A WireGuard tunnel carried inside a MASQUE tunnel. Your network sees only the MA
 The older gool: a WireGuard tunnel running inside another WireGuard tunnel, providing an additional encryption layer.
 
 Its two hops are found by the scan by default. If you already know addresses that work on your network, name them instead with `--wiw-outer 162.159.192.1:2408 --wiw-inner 188.114.96.1:2408`, or both at once with `--wiw-peers 162.159.192.1:2408,188.114.96.1:2408`. The port is required — which port gets through is what differs between networks, so none is assumed. Give only one and the scan finds the other.
-
-## Tor
-
-Built with the `tor` feature, Aether carries a Tor implementation (arti) and can combine it with the tunnel three ways:
-
-| Mode | Flag | Path | Exit address |
-| --- | --- | --- | --- |
-| Tor through the tunnel | `--tor` | you → WARP → Tor → internet | a Tor exit |
-| The tunnel through Tor | `--tor-reverse` | you → Tor → WARP → internet | a WARP exit |
-| Tor alone | `--tor-only` | you → Tor → internet | a Tor exit |
-
-```bash
-cd aether
-cargo build --release --features tor
-./target/release/aether --masque --tor
-```
-
-With `--tor` the usual proxy on `127.0.0.1:1819` keeps the WARP exit and a second one on `127.0.0.1:1820` comes out of Tor. Because Tor rides inside the tunnel, a network that blocks Tor never sees it. Any transport can carry it — `--masque` over HTTP/3 or HTTP/2, `--wg`, `--gool`, `--mim` — with nothing in between: `--wg --tor` has the WireGuard tunnel carry Tor directly. The other direction cannot do that, because Tor carries TCP only and WARP's WireGuard endpoints answer on UDP alone, so `--tor-reverse` runs MASQUE over HTTP/2 (for `--gool`, its MASQUE hop) and refuses `--wg` and `--gool-classic`. `--tor-reverse` and `--tor-only` reach Tor directly, and where Tor is blocked they fetch their own bridges from bridgedb and run them through the pluggable transports shipped in the `pt/` folder beside the binary, so there is nothing to install and nothing to paste in. See [Docs/DOCS.en.md](Docs/DOCS.en.md#tor).
 
 ## Documentation
 

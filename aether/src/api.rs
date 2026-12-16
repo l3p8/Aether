@@ -564,7 +564,6 @@ pub async fn connect(
     spec: &TunnelSpec,
     cancel: &Cancel,
 ) -> Result<()> {
-    let _handoff = crate::handoff::session();
     match spec.http {
         Some(listen) => crate::settings::set("AETHER_HTTP_PROXY", listen.to_string()),
         None => crate::settings::remove("AETHER_HTTP_PROXY"),

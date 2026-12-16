@@ -73,40 +73,7 @@ pub(crate) async fn select_protocol(base: &str) -> Protocol {
     }
 
     loop {
-        let mut extra = String::new();
-        let mut next = 5u8;
-        let take = |line: &str, extra: &mut String, next: &mut u8| -> String {
-            let key = next.to_string();
-            extra.push_str(&format!("  [{key}] {line}\n"));
-            *next += 1;
-            key
-        };
-
-        let (tor_alone, tor_chain) = if cfg!(feature = "tor") {
-            (
-                take("Tor alone, with no warp under it", &mut extra, &mut next),
-                take(
-                    "Tor and warp chained, either way round",
-                    &mut extra,
-                    &mut next,
-                ),
-            )
-        } else {
-            (String::new(), String::new())
-        };
-
-        let psiphon_alone = take(
-            "Psiphon alone, with no warp under it",
-            &mut extra,
-            &mut next,
-        );
-        let psiphon_chain = take(
-            "Psiphon and warp chained, either way round",
-            &mut extra,
-            &mut next,
-        );
-
-        let last = next;
+        let last = 5u8;
         let zero_trust_key = last.to_string();
         let zero_trust = match team_scope() {
             Some(team) => {
@@ -121,7 +88,7 @@ pub(crate) async fn select_protocol(base: &str) -> Protocol {
             "\nProtocol:\n  [1] MASQUE (modern, QUIC/H3, default)\n  \
              [2] WireGuard (classic, faster)\n  [3] WARP-in-WARP / gool\n  \
              [4] MASQUE-in-MASQUE (two masque hops, for a different exit address)\n\
-             {extra}{zero_trust}Choose [1-{last}] (default 1): "
+             {zero_trust}Choose [1-{last}] (default 1): "
         ))
         .await;
 
@@ -135,16 +102,6 @@ pub(crate) async fn select_protocol(base: &str) -> Protocol {
                 enrol_zero_trust(base).await;
                 continue;
             }
-            _ if !tor_alone.is_empty() && choice == tor_alone => {
-                crate::settings::set("AETHER_TOR", "only");
-                return Protocol::Masque;
-            }
-            _ if !tor_chain.is_empty() && choice == tor_chain => return select_tor_chain().await,
-            _ if choice == psiphon_alone => {
-                crate::settings::set("AETHER_PSIPHON", "only");
-                return Protocol::Masque;
-            }
-            _ if choice == psiphon_chain => return select_psiphon_chain().await,
             _ => return Protocol::Masque,
         }
     }
@@ -164,69 +121,6 @@ async fn select_gool() -> Protocol {
         crate::settings::set("AETHER_GOOL_MODE", "classic");
     }
     Protocol::WarpInWarp
-}
-
-async fn select_psiphon_chain() -> Protocol {
-    let answer = prompt_line(
-        "\nWhich way round?\n  \
-         [1] psiphon inside warp: you, warp, psiphon, the internet. The exit is a psiphon \
-         exit, and a network that blocks psiphon never sees it (default)\n  \
-         [2] warp inside psiphon: you, psiphon, warp, the internet. The exit is a warp exit \
-         reached from a psiphon exit, and your network never sees warp\n\
-         Choose [1-2] (default 1): ",
-    )
-    .await;
-
-    if matches!(answer.as_deref(), Some("2")) {
-        crate::settings::set("AETHER_PSIPHON", "reverse");
-        log::info!("[*] the tunnel will be dialled through psiphon, on the http/2 carrier");
-        return Protocol::Masque;
-    }
-
-    crate::settings::set("AETHER_PSIPHON", "chain");
-    log::info!("[*] psiphon will be carried inside the tunnel");
-    select_chain_carrier("psiphon").await
-}
-
-async fn select_tor_chain() -> Protocol {
-    let answer = prompt_line(
-        "\nWhich way round?\n  \
-         [1] tor inside warp: you, warp, tor, the internet. The exit is a tor exit, and a \
-         network that blocks tor never sees it (default)\n  \
-         [2] warp inside tor: you, tor, warp, the internet. The exit is a warp exit reached \
-         from a tor exit, and your network never sees warp\n\
-         Choose [1-2] (default 1): ",
-    )
-    .await;
-
-    if matches!(answer.as_deref(), Some("2")) {
-        crate::settings::set("AETHER_TOR", "reverse");
-        log::info!("[*] the tunnel will be dialled through tor, on the http/2 carrier");
-        return Protocol::Masque;
-    }
-
-    crate::settings::set("AETHER_TOR", "chain");
-    log::info!("[*] tor will be carried inside the tunnel");
-    select_chain_carrier("tor").await
-}
-
-async fn select_chain_carrier(what: &str) -> Protocol {
-    let answer = prompt_line(&format!(
-        "\nWhat carries {what}?\n  \
-         [1] MASQUE, over quic/h3 or http/2, asked next (default)\n  \
-         [2] WireGuard, warp over udp\n  \
-         [3] WARP-in-WARP / gool\n  \
-         [4] MASQUE-in-MASQUE\n\
-         Choose [1-4] (default 1): "
-    ))
-    .await;
-
-    match answer.as_deref() {
-        Some("2") => Protocol::WireGuard,
-        Some("3") => select_gool().await,
-        Some("4") => Protocol::MasqueInMasque,
-        _ => Protocol::Masque,
-    }
 }
 
 pub(crate) fn protocol_without_asking(
@@ -371,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn tor_and_psiphon_around_the_tunnel_refuse_only_what_needs_udp() {
+    fn only_what_needs_udp_refuses_a_tcp_only_carrier() {
         assert!(needs_udp_to_warp(Protocol::WireGuard, false));
         assert!(needs_udp_to_warp(Protocol::WarpInWarp, true));
         assert!(!needs_udp_to_warp(Protocol::WarpInWarp, false));

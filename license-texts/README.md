@@ -1,7 +1,7 @@
 # Standard license texts
 
 `third-party-notices.py` uses these texts for a crate whose package carries
-no license file, such as the arti and tor-* crates, boringtun and void. The
+no license file, such as boringtun and void. The
 crate's entry in THIRD-PARTY-NOTICES.txt then gives the standard text of each
 license its license expression names (both texts for `MIT OR Apache-2.0`),
 after a copyright line from the crate's authors field or, for boringtun,

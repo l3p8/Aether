@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 """Write the license notices of the Rust crates linked into aether.
 
-    python3 third-party-notices.py --target <triple> [--features <list>]
+    python3 third-party-notices.py --target <triple>
         [--manifest-path <Cargo.toml>] --output <file>
 
-The release workflow runs it after `cargo build`, with the target and
-features of that build, and ships the result as
+The release workflow runs it after `cargo build`, with the target of that
+build, and ships the result as
 LICENSES/THIRD-PARTY-NOTICES.txt beside the binary.
 
-It reads `cargo metadata --format-version 1` for that target and feature set
-and follows the normal dependencies from the aether package. Build
+It reads `cargo metadata --format-version 1` for that target and follows the
+normal dependencies from the aether package. Build
 dependencies, dev-dependencies and procedural macros only run while aether
 is built and are not linked into it, so they are left out, together with
 the crates only they depend on. That graph comes from cargo's dependency
 resolver and also keeps optional dependencies that no enabled feature turns
 on (a weak feature such as reqwest's `quinn?/ring` names quinn without
 enabling it), so the script keeps only the crates that
-`cargo tree --edges normal,no-proc-macro` lists for the same target and
-features: the ones cargo's feature resolver builds into aether.
+`cargo tree --edges normal,no-proc-macro` lists for the same target: the
+ones cargo's feature resolver builds into aether.
 
 Each crate is listed with its name, version, license expression and source,
 then the text of every license file in its package: the files whose names
@@ -27,8 +27,8 @@ files at its root named after an identifier of its license expression (such
 as MPL-2.0.txt), and its manifest's license-file. A text given earlier in
 the file is not repeated; the entry names where it is.
 
-A crate whose package carries no license file, such as the arti and tor-*
-crates and boringtun, gets the standard text of each license its expression
+A crate whose package carries no license file, such as boringtun, gets the
+standard text of each license its expression
 names (both for "MIT OR Apache-2.0") from license-texts/ beside this script,
 whose README says where each text was copied from. A copyright line comes
 first: one per entry of the crate's authors field, or the line in
@@ -137,17 +137,15 @@ def run_tool(command, cwd=None):
     return run.stdout.decode("utf-8")
 
 
-def cargo_metadata(manifest, target, features):
+def cargo_metadata(manifest, target):
     command = [
         "cargo", "metadata", "--format-version", "1", "--locked",
         "--manifest-path", manifest, "--filter-platform", target,
     ]
-    if features:
-        command += ["--features", features]
     return json.loads(run_tool(command))
 
 
-def cargo_tree(manifest, target, features):
+def cargo_tree(manifest, target):
     """The (name, version) of each crate cargo builds into the package."""
     # --color never: CI sets CARGO_TERM_COLOR=always, which colors the " (*)"
     # of a crate listed before.
@@ -156,8 +154,6 @@ def cargo_tree(manifest, target, features):
         "--target", target, "--edges", "normal,no-proc-macro",
         "--prefix", "none", "--format", "{p}",
     ]
-    if features:
-        command += ["--features", features]
     built = set()
     for line in run_tool(command).splitlines():
         if not line.strip():
@@ -473,7 +469,6 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--target", required=True, help="the target triple of the build")
-    parser.add_argument("--features", default="", help="the features of the build, e.g. tor")
     parser.add_argument(
         "--manifest-path",
         default=os.path.join(here, "aether", "Cargo.toml"),
@@ -482,8 +477,8 @@ def main():
     parser.add_argument("--output", required=True, help="the file to write")
     args = parser.parse_args()
 
-    metadata = cargo_metadata(args.manifest_path, args.target, args.features)
-    built = cargo_tree(args.manifest_path, args.target, args.features)
+    metadata = cargo_metadata(args.manifest_path, args.target)
+    built = cargo_tree(args.manifest_path, args.target)
     root, crates = linked_packages(metadata, built)
     if not crates:
         fail("no crate is linked into the package")
@@ -528,10 +523,9 @@ def main():
             add_text(lines, given, relative, text, f"{title}, {relative}")
         entries.append("\n".join(lines))
 
-    features = args.features or "default"
     header = [
         f"Third-party notices for {root['name']} {root['version']}",
-        f"Target: {args.target}, features: {features}",
+        f"Target: {args.target}",
         "",
         paragraph(
             f"{root['name']} links the Rust standard library and the {len(crates)} Rust crates "

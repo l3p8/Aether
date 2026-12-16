@@ -36,12 +36,6 @@ pub enum AetherError {
     Cancelled,
 
     #[error(transparent)]
-    Psiphon(#[from] crate::psiphon::PsiphonError),
-
-    #[error(transparent)]
-    Tor(#[from] crate::tor::TorError),
-
-    #[error(transparent)]
     Netstack(#[from] crate::netstack::NetstackError),
 
     #[error(transparent)]
@@ -84,9 +78,6 @@ pub enum AetherError {
     Opener(#[from] crate::opener::OpenerError),
 
     #[error(transparent)]
-    Bridge(#[from] crate::bridges::BridgeError),
-
-    #[error(transparent)]
     MasqueH2(#[from] crate::masque_h2::H2Error),
 
     #[error(transparent)]
@@ -94,9 +85,6 @@ pub enum AetherError {
 
     #[error(transparent)]
     Endpoint(#[from] crate::modes::endpoints::EndpointError),
-
-    #[error(transparent)]
-    Carrier(#[from] crate::carrier::CarrierError),
 
     #[error(transparent)]
     Task(#[from] crate::relay::TaskError),

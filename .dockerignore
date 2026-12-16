@@ -16,5 +16,3 @@ aether/**/*.pem
 aether/**/*.key
 **/routes.conf
 **/routes-*.conf
-**/pt/
-**/*-tor/

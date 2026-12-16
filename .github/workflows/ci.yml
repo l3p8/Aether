@@ -70,16 +70,8 @@ jobs:
       - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings -D clippy::await_holding_lock
 
-      - name: Clippy (--features tor)
-        run: cargo clippy --all-targets --features tor -- -D warnings -D clippy::await_holding_lock
-
       - name: Nextest (default features)
         run: cargo nextest run --no-fail-fast --all-targets
 
-      - name: Nextest (--features tor)
-        run: cargo nextest run --no-fail-fast --all-targets --features tor
-
-      - name: Doc tests (default + tor)
-        run: |
-          cargo test --doc
-          cargo test --doc --features tor
+      - name: Doc tests
+        run: cargo test --doc

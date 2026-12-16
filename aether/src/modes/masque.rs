@@ -161,7 +161,6 @@ pub(crate) async fn run_masque(
     lastconn_path: String,
     gool_inner: Option<String>,
 ) -> Result<()> {
-    let _handoff = crate::handoff::session();
     let forced = pinned_peer();
 
     let mut quick_peer: Option<SocketAddr> = None;

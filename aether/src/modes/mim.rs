@@ -269,7 +269,6 @@ pub(crate) async fn run_mim(
     secondary: account::Identity,
     listeners: Listeners,
 ) -> Result<()> {
-    let _handoff = crate::handoff::session();
     let pinned = mim_endpoints_from_env()?;
 
     match (pinned.outer, pinned.inner) {

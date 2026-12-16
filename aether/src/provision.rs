@@ -1,11 +1,9 @@
 use std::net::SocketAddr;
 
-use crate::carrier::carrier_upstream;
 use crate::error::{AetherError, Result};
 use crate::modes::env_value;
 use crate::prompt::prompt_line;
-use crate::relay::TaskGuard;
-use crate::{account, config, consts, psiphon, socks, tor, zerotrust};
+use crate::{account, config, consts, socks, zerotrust};
 
 pub(crate) fn team_scope() -> Option<String> {
     zerotrust::TeamSettings::from_env().map(|settings| settings.team)
@@ -382,29 +380,6 @@ pub(crate) fn register_request() -> Result<Option<RegisterSet>> {
 }
 
 pub(crate) async fn register_identities(wanted: RegisterSet, base_config: &str) -> Result<()> {
-    let carrier = match (tor::mode(), psiphon::mode()) {
-        (tor::Mode::Reverse, psiphon::Mode::Reverse) => {
-            return Err(AetherError::from(
-                crate::cli::CliError::TwoRegistrationCarriers,
-            ));
-        }
-        (tor::Mode::Reverse, _) => Some((
-            "tor",
-            tor::start_reverse(tor::state_dir(base_config)).await?,
-        )),
-        (_, psiphon::Mode::Reverse) => Some((
-            "psiphon",
-            psiphon::start_reverse(psiphon::state_dir(base_config)).await?,
-        )),
-        _ => None,
-    };
-    let mut carried = TaskGuard::new();
-    if let Some((name, (socks, carrier))) = carrier {
-        carried.push(carrier.abort_handle());
-        crate::settings::set("AETHER_UPSTREAM", carrier_upstream(name, socks)?);
-        log::info!("[+] the identities are registered through {name}");
-    }
-
     let wireguard = warp_config_path(base_config);
     let masque = masque_config_path(base_config);
     let identities = [

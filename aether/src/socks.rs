@@ -118,10 +118,6 @@ fn routes() -> &'static RuleSet {
     ROUTES.get_or_init(RuleSet::from_env)
 }
 
-pub(crate) fn routes_given() -> bool {
-    !routes().is_empty()
-}
-
 fn host_of(target: &Target) -> Host<'_> {
     match target {
         Target::Domain(name) => Host::Domain(name.as_str()),
@@ -187,7 +183,7 @@ pub(crate) fn warn_if_world_reachable(kind: &str, listen: SocketAddr) {
     );
 }
 
-/// Where aether dials a listener of its own, or of Tor or Psiphon, bound on `bound`: there, but a
+/// Where aether dials a listener of its own, bound on `bound`: there, but a
 /// listener bound on every address (0.0.0.0 or ::) is dialled on the loopback address of its
 /// family, which every system answers there; Windows refuses to connect to an unspecified address.
 /// `bound` is the address the system gave, so a port 0 asked for is the port it picked.
@@ -367,67 +363,6 @@ where
             }
         }
     }
-}
-
-/// How long [`until_answered`] first waits for a reply: a socks5 server that is up answers at once.
-const ANSWER_WAIT: Duration = Duration::from_secs(2);
-
-/// How long each later greeting of [`until_answered`] may wait in the queue of a held listener.
-const QUEUED_WAIT: Duration = Duration::from_secs(60);
-
-/// Whether a socks5 server answers on `address` within `wait`: it takes the connection and accepts
-/// the greeting, which offers no authentication, as the core's own server does. A listener that is
-/// held but not served yet, as the core's own between two tunnels, takes the connection and says
-/// nothing, so it does not count until it does; nor does a peer that sends back anything else, as
-/// a connection to itself echoes the greeting.
-pub(crate) async fn answers(address: SocketAddr, wait: Duration) -> bool {
-    let greeting = async {
-        let mut sock = TcpStream::connect(address).await.ok()?;
-        sock.write_all(&[VER, 1, 0x00]).await.ok()?;
-        let mut reply = [0u8; 2];
-        sock.read_exact(&mut reply).await.ok()?;
-        Some(reply == [VER, 0x00])
-    };
-    matches!(tokio::time::timeout(wait, greeting).await, Ok(Some(true)))
-}
-
-/// Waits until the socks5 server on `address` answers, and calls `waiting` once if it does not at
-/// once. A held listener that no server takes yet keeps a greeting in its queue and has it answered
-/// as soon as one does, so after the first look each greeting may wait there long: short ones, one
-/// after another, would each leave a dead connection in that queue. Between two greetings that go
-/// unanswered or are refused, it pauses for `pause`.
-pub(crate) async fn until_answered(address: SocketAddr, pause: Duration, waiting: impl FnOnce()) {
-    if answers(address, ANSWER_WAIT).await {
-        return;
-    }
-    waiting();
-    while !answers(address, QUEUED_WAIT).await {
-        tokio::time::sleep(pause).await;
-    }
-}
-
-/// Passes every client of `listener` on to `to`, byte for byte, until it fails or is aborted: a
-/// proxy that listens on `to`, a port of its own choosing, is reached on `listener`'s address, which
-/// the caller held before that proxy was up. A client `to` does not take is closed.
-pub(crate) async fn forward<L: Borrow<TcpListener>>(
-    listener: L,
-    kind: &'static str,
-    to: SocketAddr,
-    count: Count,
-) -> Result<()> {
-    warn_if_world_reachable(kind, listener.borrow().local_addr()?);
-    accept_clients(
-        listener,
-        kind,
-        client_limit(),
-        move |sock, peer| async move {
-            match TcpStream::connect(to).await {
-                Ok(remote) => relay_generic(sock, remote, half_close_linger(), count).await,
-                Err(e) => log::debug!("{kind} client {peer}: {to} did not take it: {e}"),
-            }
-        },
-    )
-    .await
 }
 
 fn due(last: &mut Option<std::time::Instant>, every: Duration) -> bool {
@@ -1046,297 +981,6 @@ async fn handle_connect(
     Ok(())
 }
 
-pub(crate) async fn serve_connector<F, Fut, S>(
-    listener: TcpListener,
-    kind: &'static str,
-    rules: bool,
-    count: Count,
-    connect: F,
-) -> Result<()>
-where
-    F: Fn(String, u16) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = std::io::Result<S>> + Send + 'static,
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    let listen = listener.local_addr()?;
-    log::info!("[+] {kind} listening on {listen}");
-    warn_if_world_reachable(kind, listen);
-
-    accept_clients(listener, kind, client_limit(), move |sock, peer| {
-        let connect = connect.clone();
-        async move {
-            if let Err(e) = serve_one_through(sock, rules, count, connect).await {
-                log::debug!("{kind} client {peer} ended: {e}");
-            }
-        }
-    })
-    .await
-}
-
-async fn serve_one_through<F, Fut, S>(
-    mut sock: TcpStream,
-    rules: bool,
-    count: Count,
-    connect: F,
-) -> Result<()>
-where
-    F: Fn(String, u16) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = std::io::Result<S>> + Send + 'static,
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    let (cmd, target, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_request(&mut sock))
-        .await
-        .map_err(|_| AetherError::from(SocksError::HandshakeTimeout))??;
-
-    if cmd == CMD_UDP_ASSOCIATE {
-        return handle_udp_over_connector(sock, rules, connect, target).await;
-    }
-
-    if cmd != CMD_CONNECT {
-        let _ = reply(&mut sock, REP_NOT_SUPPORTED).await;
-        return Err(AetherError::from(SocksError::NotCarried));
-    }
-
-    let admitted = if rules {
-        admit(sock, &target, port).await?
-    } else {
-        Some(Admitted {
-            sock,
-            head: Vec::new(),
-            replied: false,
-        })
-    };
-    let Some(Admitted {
-        mut sock,
-        head,
-        replied,
-    }) = admitted
-    else {
-        return Ok(());
-    };
-
-    let host = match &target {
-        Target::Domain(name) => name.clone(),
-        Target::Ip(ip) => ip.to_string(),
-    };
-
-    match connect(host.clone(), port).await {
-        Ok(mut remote) => {
-            if !replied {
-                reply_bound(&mut sock, "0.0.0.0:0".parse().unwrap()).await?;
-            }
-            if !head.is_empty() {
-                remote.write_all(&head).await?;
-                remote.flush().await?;
-            }
-            relay_generic(sock, remote, half_close_linger(), count).await;
-            Ok(())
-        }
-        Err(error) => {
-            refuse(&mut sock, replied, REP_GENERAL).await;
-            Err(AetherError::from(SocksError::Unreachable {
-                host: host.to_string(),
-                port,
-                reason: error.to_string(),
-            }))
-        }
-    }
-}
-
-const DNS_PORT: u16 = 53;
-const DNS_OVER_TCP_TIMEOUT: Duration = Duration::from_secs(20);
-const DNS_MAX_IN_FLIGHT: usize = 32;
-
-async fn dns_over_stream<S>(mut stream: S, query: Vec<u8>) -> std::io::Result<Vec<u8>>
-where
-    S: AsyncRead + AsyncWrite + Send + Unpin,
-{
-    if query.len() > u16::MAX as usize {
-        return Err(std::io::Error::other("dns query is too long to frame"));
-    }
-
-    let mut framed = Vec::with_capacity(query.len() + 2);
-    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
-    framed.extend_from_slice(&query);
-    stream.write_all(&framed).await?;
-    stream.flush().await?;
-
-    let mut len = [0u8; 2];
-    stream.read_exact(&mut len).await?;
-    let mut answer = vec![0u8; u16::from_be_bytes(len) as usize];
-    stream.read_exact(&mut answer).await?;
-    Ok(answer)
-}
-
-async fn handle_udp_over_connector<F, Fut, S>(
-    mut sock: TcpStream,
-    rules: bool,
-    connect: F,
-    requested: Target,
-) -> Result<()>
-where
-    F: Fn(String, u16) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = std::io::Result<S>> + Send + 'static,
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    let control_peer = sock.peer_addr()?;
-    let expected_ip = expected_udp_source(control_peer, &requested);
-
-    let relay = UdpSocket::bind(udp_relay_address(&sock)?).await?;
-    let relay_addr = relay.local_addr()?;
-    reply_bound(&mut sock, relay_addr).await?;
-
-    let direct_relay = crate::egress::udp_bind("0.0.0.0:0".parse().expect("a wildcard address"))?;
-    let (answers_tx, mut answers_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
-    let in_flight = Arc::new(Semaphore::new(DNS_MAX_IN_FLIGHT));
-
-    let mut client: Option<SocketAddr> = None;
-    let mut refused: u64 = 0;
-    let mut dropped_udp: u64 = 0;
-    let mut cbuf = vec![0u8; 65535];
-    let mut dbuf = vec![0u8; 65535];
-    let mut ctrl = [0u8; 256];
-
-    loop {
-        tokio::select! {
-            r = relay.recv_from(&mut cbuf) => {
-                let (n, from) = match r { Ok(v) => v, Err(_) => break };
-                if !udp_source_allowed(expected_ip, client, from) {
-                    refused += 1;
-                    if refused == 1 || refused.is_multiple_of(64) {
-                        log::warn!(
-                            "[-] udp relay {relay_addr} dropped a datagram from {from}; \
-                             this association only serves {expected_ip} (refused={refused})"
-                        );
-                    }
-                    continue;
-                }
-                if client.is_none() {
-                    log::debug!("udp relay {relay_addr} latched to client {from}");
-                    client = Some(from);
-                }
-
-                let Some((dst, (dst_port, payload))) = parse_udp_request(&cbuf[..n]) else {
-                    continue;
-                };
-
-                let action = if rules {
-                    routes().decide(host_of(&dst), dst_port)
-                } else {
-                    Action::Proxy
-                };
-                match action {
-                    Action::Block => {
-                        log::debug!("[route] block udp {dst}:{dst_port}");
-                        continue;
-                    }
-                    Action::Direct => {
-                        send_udp_direct(&direct_relay, &dst, dst_port, &payload, control_peer.ip()).await;
-                        continue;
-                    }
-                    Action::Proxy => {}
-                }
-
-                if dst_port != DNS_PORT {
-                    dropped_udp += 1;
-                    if dropped_udp == 1 || dropped_udp.is_multiple_of(64) {
-                        log::debug!(
-                            "[-] udp to {dst}:{dst_port} cannot be carried: this listener \
-                             reaches the internet over tcp only (dropped={dropped_udp})"
-                        );
-                    }
-                    continue;
-                }
-
-                let resolver = match dst {
-                    Target::Ip(ip) => SocketAddr::new(ip, dst_port),
-                    Target::Domain(name) => {
-                        log::debug!("[-] dns resolver given as the name {name}; give an address instead");
-                        continue;
-                    }
-                };
-
-                let permit = match in_flight.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        log::debug!("[-] too many dns lookups are already in flight; dropping one");
-                        continue;
-                    }
-                };
-
-                let connect = connect.clone();
-                let answers_tx = answers_tx.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let exchange = async {
-                        let stream = connect(resolver.ip().to_string(), resolver.port()).await?;
-                        dns_over_stream(stream, payload).await
-                    };
-                    match tokio::time::timeout(DNS_OVER_TCP_TIMEOUT, exchange).await {
-                        Ok(Ok(answer)) => {
-                            let _ = answers_tx.send((resolver, answer)).await;
-                        }
-                        Ok(Err(e)) => log::debug!("dns over tcp to {resolver} failed: {e}"),
-                        Err(_) => log::debug!("dns over tcp to {resolver} timed out"),
-                    }
-                });
-            }
-
-            maybe = answers_rx.recv() => {
-                let Some((src, answer)) = maybe else { break };
-                if let Some(c) = client {
-                    let pkt = build_udp_reply(src, &answer);
-                    let _ = relay.send_to(&pkt, c).await;
-                }
-            }
-
-            r = direct_relay.recv_from(&mut dbuf) => {
-                let Ok((n, from)) = r else { continue };
-                if let Some(c) = client {
-                    let pkt = build_udp_reply(from, &dbuf[..n]);
-                    let _ = relay.send_to(&pkt, c).await;
-                }
-            }
-
-            r = sock.read(&mut ctrl) => {
-                match r { Ok(0) | Err(_) => break, Ok(_) => {} }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-pub(crate) async fn relay_generic<A, B>(client: A, remote: B, linger: Duration, count: Count)
-where
-    A: AsyncRead + AsyncWrite + Send + Unpin,
-    B: AsyncRead + AsyncWrite + Send + Unpin,
-{
-    let (mut client_rd, mut client_wr) = tokio::io::split(client);
-    let (mut remote_rd, mut remote_wr) = tokio::io::split(remote);
-    let activity = Activity::new();
-    let (up, down) = match count {
-        Count::Here => (Way::Up, Way::Down),
-        Count::FurtherOn => (Way::Uncounted, Way::Uncounted),
-    };
-
-    let upload = async {
-        let _ = pump(&mut client_rd, &mut remote_wr, &activity, up).await;
-        let _ = remote_wr.shutdown().await;
-    };
-
-    let download = async {
-        if pump(&mut remote_rd, &mut client_wr, &activity, down)
-            .await
-            .is_ok()
-        {
-            let _ = client_wr.shutdown().await;
-        }
-    };
-
-    relay_halves(upload, download, &activity, linger).await;
-}
-
 const RELAY_CHUNK: usize = 16384;
 
 pub(crate) fn half_close_linger() -> Duration {
@@ -1460,19 +1104,11 @@ async fn relay_direct(client: TcpStream, remote: TcpStream, linger: Duration) {
     relay_halves(upload, download, &activity, linger).await;
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Count {
-    Here,
-    FurtherOn,
-}
-
 /// The traffic total that the bytes a pump moves count toward.
 #[derive(Clone, Copy)]
 enum Way {
     Up,
     Down,
-    /// None: they are counted elsewhere.
-    Uncounted,
 }
 
 async fn pump<R, W>(from: &mut R, to: &mut W, activity: &Activity, way: Way) -> std::io::Result<()>
@@ -1491,7 +1127,6 @@ where
         match way {
             Way::Up => crate::stats::add_up(n),
             Way::Down => crate::stats::add_down(n),
-            Way::Uncounted => {}
         }
         activity.touch();
     }
@@ -2077,124 +1712,20 @@ mod relay_tests {
         server.abort();
     }
 
-    /// Serves `listener` with a stand-in socks5 server that answers each greeting with `reply`.
-    fn greeted_with(
-        listener: &Arc<TcpListener>,
-        reply: Option<[u8; 2]>,
-    ) -> tokio::task::JoinHandle<Result<()>> {
-        tokio::spawn(accept_clients(
-            Arc::clone(listener),
-            "test",
-            4,
-            move |mut sock, _peer| async move {
-                let mut greeting = [0u8; 3];
-                if sock.read_exact(&mut greeting).await.is_ok() {
-                    // None: send the greeting back, as a connection to itself does.
-                    let _ = sock
-                        .write_all(&reply.unwrap_or([greeting[0], greeting[1]]))
-                        .await;
-                }
-            },
-        ))
-    }
-
-    #[tokio::test]
-    async fn a_held_listener_answers_only_once_served() {
-        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
-        let address = listener.local_addr().unwrap();
-        // Held, but no one serves it: the connection is taken, the greeting goes unanswered.
-        assert!(!answers(address, Duration::from_millis(300)).await);
-
-        let server = greeted_with(&listener, Some([VER, 0x00]));
-        assert!(answers(address, Duration::from_secs(2)).await);
-        server.abort();
-        let _ = server.await;
-
-        // A peer that sends the greeting back is no socks5 server.
-        let echo = greeted_with(&listener, None);
-        assert!(!answers(address, Duration::from_secs(2)).await);
-        echo.abort();
-
-        // A port nothing listens on.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_address = closed.local_addr().unwrap();
-        drop(closed);
-        assert!(!answers(closed_address, Duration::from_secs(2)).await);
-    }
-
-    #[tokio::test]
-    async fn a_greeting_queued_on_a_held_listener_is_answered_as_soon_as_it_is_served() {
-        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
-        let address = listener.local_addr().unwrap();
-        let (told, mut waiting_told) = mpsc::unbounded_channel::<()>();
-        // A pause far longer than the test: the wait must not end by trying again.
-        let waiting = tokio::spawn(until_answered(
-            address,
-            Duration::from_secs(600),
-            move || {
-                let _ = told.send(());
-            },
-        ));
-        tokio::time::timeout(ANSWER_WAIT * 3, waiting_told.recv())
-            .await
-            .expect("the first look goes unanswered and the wait is told")
-            .expect("told once");
-        // The next greeting waits in the queue meanwhile.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!waiting.is_finished());
-
-        let server = greeted_with(&listener, Some([VER, 0x00]));
-        tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .expect("answered as soon as a server takes the queue")
-            .unwrap();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn forward_passes_clients_on_to_the_port_behind() {
-        // The proxy behind, on a port of its own, echoes what it gets.
-        let behind = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let to = behind.local_addr().unwrap();
-        let echo = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = behind.accept().await {
-                tokio::spawn(async move {
-                    let (mut rd, mut wr) = sock.split();
-                    let _ = tokio::io::copy(&mut rd, &mut wr).await;
-                });
-            }
-        });
-        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = held.local_addr().unwrap();
-        let forwarder = tokio::spawn(forward(held, "test", to, Count::FurtherOn));
-
-        let mut client = TcpStream::connect(address).await.unwrap();
-        client.write_all(b"hello").await.unwrap();
-        let mut answer = [0u8; 5];
-        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut answer))
-            .await
-            .expect("the answer comes back through the held port")
-            .unwrap();
-        assert_eq!(&answer, b"hello");
-
-        forwarder.abort();
-        echo.abort();
-    }
-
     #[tokio::test]
     async fn a_port_in_use_is_told_with_the_option_that_sets_it() {
         let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = taken.local_addr().unwrap();
-        let error = bind_listener("psiphon socks5", address, "--psiphon-bind")
+        let error = bind_listener("socks5", address, "--bind")
             .await
             .expect_err("the port is taken")
             .to_string();
         assert!(
-            error.contains(&format!("the psiphon socks5 listener cannot use {address}")),
+            error.contains(&format!("the socks5 listener cannot use {address}")),
             "{error}"
         );
         assert!(
-            error.ends_with("choose another port with --psiphon-bind"),
+            error.ends_with("choose another port with --bind"),
             "{error}"
         );
     }
@@ -2768,114 +2299,6 @@ pub async fn serve_http<L: Borrow<TcpListener>>(listener: L, stack: StackHandle)
         }
     })
     .await
-}
-
-pub(crate) async fn serve_http_connector<F, Fut, S>(
-    listener: TcpListener,
-    kind: &'static str,
-    count: Count,
-    connect: F,
-) -> Result<()>
-where
-    F: Fn(String, u16) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = std::io::Result<S>> + Send + 'static,
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    let listen = listener.local_addr()?;
-    log::info!("[+] {kind} listening on {listen}");
-    warn_if_world_reachable(kind, listen);
-
-    accept_clients(listener, kind, client_limit(), move |sock, peer| {
-        let connect = connect.clone();
-        async move {
-            if let Err(e) = handle_http_through(sock, count, connect).await {
-                log::debug!("{kind} client {peer} ended: {e}");
-            }
-        }
-    })
-    .await
-}
-
-async fn handle_http_through<F, Fut, S>(mut sock: TcpStream, count: Count, connect: F) -> Result<()>
-where
-    F: Fn(String, u16) -> Fut,
-    Fut: Future<Output = std::io::Result<S>>,
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    let (head, early) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_head(&mut sock))
-        .await
-        .map_err(|_| {
-            AetherError::Other("the client did not send a request head in time".into())
-        })??;
-    let text = String::from_utf8_lossy(&head).to_string();
-    let first_line = text.lines().next().unwrap_or_default();
-
-    let request = match parse_request_line(first_line) {
-        Some(value) => value,
-        None => {
-            let _ = sock
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-                .await;
-            return Err(AetherError::Other(format!(
-                "unsupported http proxy request: {first_line}"
-            )));
-        }
-    };
-
-    let target = match request.authority.parse::<IpAddr>() {
-        Ok(ip) => Target::Ip(ip),
-        Err(_) => Target::Domain(request.authority.clone()),
-    };
-
-    match routes().decide(host_of(&target), request.port) {
-        Action::Block => {
-            log::debug!("[route] block http {}:{}", request.authority, request.port);
-            let _ = sock
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                .await;
-            return Ok(());
-        }
-        Action::Direct => {
-            log::debug!("[route] direct http {}:{}", request.authority, request.port);
-            return relay_http_direct(sock, &request, &head, &early).await;
-        }
-        Action::Proxy => {}
-    }
-
-    let remote = match connect(request.authority.clone(), request.port).await {
-        Ok(remote) => remote,
-        Err(error) => {
-            let _ = sock
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                .await;
-            return Err(AetherError::Other(format!(
-                "{}:{}: {error}",
-                request.authority, request.port
-            )));
-        }
-    };
-
-    let mut remote = remote;
-
-    match &request.rewritten {
-        Some(line) => {
-            remote
-                .write_all(forwarded_head(line, &text).as_bytes())
-                .await?;
-        }
-        None => {
-            sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await?;
-        }
-    }
-
-    if !early.is_empty() {
-        remote.write_all(&early).await?;
-    }
-    remote.flush().await?;
-
-    relay_generic(sock, remote, half_close_linger(), count).await;
-    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]

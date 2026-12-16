@@ -18,7 +18,6 @@ process: the tunnel, a user-space TCP/IP stack, and the proxy.
 - [Zero Trust](#zero-trust)
 - [Routing rules](#routing-rules)
 - [Upstream proxy](#upstream-proxy)
-- [Tor](#tor)
 - [Firewall mark](#firewall-mark)
 - [Proxy limits and timeouts](#proxy-limits-and-timeouts)
 - [Identity files](#identity-files)
@@ -136,26 +135,22 @@ of this applies to `--h2`, which is TCP.
 
 Cloudflare tags a WARP session with the country of the address its handshake came
 from, and the tag stays for the life of the connection. `--handshake-via` uses
-that: the HTTP/3 handshake goes through a helper abroad, and once it is done the
+that: the HTTP/3 handshake goes through a proxy abroad, and once it is done the
 same QUIC connection moves to this line. The traffic then goes direct at full
-speed while the exit stays in the helper's country.
+speed while the exit stays in the proxy's country.
 
 ```sh
-aether --h3 --handshake-via DE
 aether --h3 --handshake-via socks5://127.0.0.1:1080
+aether --h3 --handshake-via http://alice:s3cret@proxy.example:8080
 ```
 
-A two-letter region starts psiphon there and keeps it for the reconnects of the
-run; a `socks5://` or `http://` URL uses that proxy instead. The helper carries
-only the handshake, a few kilobytes, over an HTTP/2 tunnel of its own. It has to
-reach the Cloudflare node this line reaches, or the connection has nowhere to move
-to: from Iran, which lands on FRA, `DE` does. `--exit-loc` defaults to the region,
-so a session that came out anywhere else is refused rather than used, and the next
-try starts another psiphon. The move needs HTTP/3, because TCP cannot change its
-address, and an IPv4 gateway, so it does not combine with `--h2` or `-6`. It
-applies to the outer hop of `--gool` and `--mim` as well, whose inner hop then
-leaves from the same country. When the tunnel psiphon would start through carries
-no data, psiphon starts straight from this line.
+The proxy carries only the handshake, a few kilobytes, so the rest of the run goes
+out from this line. It has to reach the Cloudflare node this line reaches, or the
+connection has nowhere to move to: from Iran, which lands on FRA, one in Germany
+does. The move needs HTTP/3, because TCP cannot change its address, and an IPv4
+gateway, so it does not combine with `--h2` or `-6`. It applies to the outer hop
+of `--gool` and `--mim` as well, whose inner hop then leaves from the same country.
+When the proxy carries no data, the handshake goes out from this line instead.
 
 `--gool` has a way of its own that needs no helper. It dials its WireGuard hop
 through a public NAT64, so Cloudflare sees that NAT64's address and puts the exit
@@ -271,9 +266,8 @@ handshake, signed certificate timestamps and OCSP asked for. They offer `h2` the
 `http/1.1`, as Chrome does, but `h3` over QUIC, which carries TLS 1.3 alone; the
 HTTP/2 carrier speaks HTTP/2, which Cloudflare picks. Certificates are not checked,
 except the MASQUE gateway's with `--team` or `--tls-verify`, which must match one of
-Aether's pins. Zero Trust sign-in, the Tor bridge and relay lists and the
-exit-location lookup keep a TLS of their own. Sixteen options change the fingerprint
-of all four:
+Aether's pins. Zero Trust sign-in and the exit-location lookup keep a TLS of their
+own. Sixteen options change the fingerprint of all four:
 
 - `--tls-ciphers` sets the TLS 1.2 cipher suites, listed after the TLS 1.3 ones:
   names separated by `:`, as BoringSSL reads a cipher string. HTTP/3 lists none.
@@ -449,12 +443,10 @@ bank.ir
 aether --routes /etc/aether/routes.conf
 ```
 
-Rules apply to TCP and UDP, and on every proxy Aether serves: the main one, and
-those of Tor and Psiphon. The one exception is the proxy `--tor-reverse` dials the
-tunnel through, which carries that tunnel and nothing else. Per-application rules
-are deliberately not here: in tun mode the traffic has already lost its
-application identity by the time it reaches Aether, so that split belongs to the
-platform client.
+Rules apply to TCP and UDP, and on every proxy Aether serves: the SOCKS5 one and
+the HTTP CONNECT one. Per-application rules are deliberately not here: in tun mode
+the traffic has already lost its application identity by the time it reaches Aether,
+so that split belongs to the platform client.
 
 ### Name rules behind a tun
 
@@ -504,123 +496,6 @@ API host names itself. A destination matched by `--route-direct` does not, becau
 that rule exists to bypass the tunnel.
 
 The same setting is available as `AETHER_UPSTREAM`.
-
-## Tor
-
-Aether carries a Tor implementation (arti) and can combine it with the tunnel in
-three ways. All of them need a build made with the tor feature, because it is a
-large dependency:
-
-```sh
-cd aether
-cargo build --release --features tor
-```
-
-| Mode | Flag | Path | Exit address |
-| --- | --- | --- | --- |
-| Tor through the tunnel | `--tor` | you, WARP, Tor, the internet | a Tor exit |
-| The tunnel through Tor | `--tor-reverse` | you, Tor, WARP, the internet | a WARP exit |
-| Tor alone | `--tor-only` | you, Tor, the internet | a Tor exit |
-
-### Tor through the tunnel
-
-```sh
-aether --masque --tor
-```
-
-Tor's guards are dialled through the tunnel, so a network that blocks Tor never
-sees it. Any transport can carry it — `--masque` over HTTP/3 or HTTP/2, `--wg`,
-`--gool`, `--mim` — because Tor's own traffic is TCP and it simply rides the
-tunnel's proxy. Nothing sits in between: with `--wg --tor` the WireGuard tunnel
-carries Tor directly. The usual proxy on `127.0.0.1:1819` keeps the WARP exit, and
-a second one on `127.0.0.1:1820` comes out of Tor, so an application can use either:
-
-```sh
-curl -x socks5h://127.0.0.1:1819 https://www.cloudflare.com/cdn-cgi/trace
-curl -x socks5h://127.0.0.1:1820 https://check.torproject.org/api/ip
-```
-
-### The tunnel through Tor
-
-```sh
-aether --masque --tor-reverse
-```
-
-The other way round: Tor is bootstrapped first, and the tunnel is then dialled
-through it, so the WARP edge is reached from a Tor exit and the network you are on
-never sees WARP at all. The proxy on `127.0.0.1:1819` comes out of WARP as usual.
-Tor carries TCP only, and WARP's WireGuard endpoints answer on UDP alone, so this
-mode runs MASQUE over HTTP/2, the outer hop of `gool` too, and refuses WireGuard and
-the classic gool (`--gool-classic`). If you want
-WireGuard in the path, put Tor inside the tunnel with `--tor` instead, where the
-WireGuard tunnel carries Tor directly. This mode also needs Tor reachable before
-anything else works, so on a network that blocks Tor, give it bridges.
-
-### Tor alone
-
-```sh
-aether --tor-only
-```
-
-No tunnel and no WARP identity: the proxy on `--bind` is plain Tor.
-
-### Bridges
-
-On a network that blocks Tor outright, `--tor` still works, because Tor rides
-inside the tunnel. `--tor-reverse` and `--tor-only` have to reach Tor first, so
-they turn to bridges on their own:
-
-```sh
-aether --tor-only
-```
-
-Aether tries Tor plainly for a moment, and when that gets nowhere it asks
-bridgedb which bridges suit the country it appears to be in, then works through
-them one transport at a time: obfs4 first, then webtunnel, then snowflake.
-Whichever gets through is remembered for next time.
-
-The release archives carry the transport binaries in a `pt/` folder beside
-`aether`, and that folder is the first place Aether looks, so a release needs no
-setting up. Failing that it searches `PATH`, the usual system directories, and
-Tor Browser's own bundled transports.
-
-A bridge counts as working only once a stream has actually opened through it, so
-a client that reaches 100% but cannot carry traffic is dropped and the next
-bridge is tried.
-
-To pin everything down by hand instead:
-
-```sh
-aether --tor-only \
-  --tor-bridge "obfs4 192.0.2.55:38114 316E643333645F6D79216558614D3931657A5F5F cert=... iat-mode=0" \
-  --tor-pt /usr/bin/lyrebird
-```
-
-Repeat `--tor-bridge` for more than one. `--tor-pt` names the pluggable transport
-binary the bridge needs (obfs4 is assumed; write `snowflake=/path` for another).
-`--tor-bridges` goes to bridges at once without trying Tor plainly first, and
-`--no-tor-bridges` never uses them at all.
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `--tor`, `--tor-reverse`, `--tor-only`, `AETHER_TOR` | off | which mode |
-| `--tor-bind`, `AETHER_TOR_BIND` | `127.0.0.1:1820` | the Tor proxy address |
-| `--tor-dir`, `AETHER_TOR_DIR` | `<config>-tor` | directory cache and state |
-| `--tor-bridge`, `AETHER_TOR_BRIDGES` | fetched as needed | bridge lines, `;` separated; also `auto` or `off` |
-| `--tor-bridges` | | go to bridges at once, without trying Tor plainly |
-| `--no-tor-bridges` | | never use bridges, however blocked the network looks |
-| `--tor-pt`, `AETHER_TOR_PT` | found on its own | transport binaries, `;` separated |
-| `--tor-pt-dir`, `AETHER_TOR_PT_DIR` | `pt/` beside the binary | another folder to search for them |
-| `AETHER_TOR_COUNTRY` | detected | which country to ask bridgedb about, e.g. `ir` |
-| `AETHER_TOR_DIRECT_SECS` | 75 | how long to try Tor plainly before bridges |
-| `AETHER_TOR_STALL_SECS` | 75 | drop a bridge after this long without headway |
-| `AETHER_TOR_BRIDGE_SECS` | 360 | the longest any one bridge may take |
-| `AETHER_TOR_CHECK` | `check.torproject.org:443` | what Tor must reach before it counts as up |
-| `AETHER_TOR_LOG` | `info` | how loud Tor is: `info`, `debug`, `trace` |
-
-Host names are handed to Tor rather than resolved here, so nothing leaks to the
-local resolver and `.onion` addresses work. Only CONNECT is carried: Tor has no
-UDP. The first bootstrap takes a while because it downloads the directory.
 
 ## Firewall mark
 
@@ -802,7 +677,7 @@ Every flag has an equivalent variable. Flags win when both are set.
 | `AETHER_REPROVISION` | replace an identity Cloudflare refused |
 | `AETHER_QUICK_RECONNECT` | reuse the saved endpoint |
 | `AETHER_MASQUE_HTTP2`, `AETHER_MASQUE_H2_PEER` | HTTP/2 carrier; `--h3` sets it to `0` |
-| `AETHER_HANDSHAKE_VIA` | `--handshake-via`: a region, where psiphon is started, or a proxy URL for the HTTP/3 handshake |
+| `AETHER_HANDSHAKE_VIA` | `--handshake-via`: a `socks5://` or `http://` proxy URL for the HTTP/3 handshake |
 | `AETHER_OPENER` | what opens a UDP flow: `auto`, `stun`, `quic-v2` or `off` |
 | `AETHER_QUIC_V2` | `0` leaves the QUIC v2 packet out of the opener |
 | `AETHER_NAT64` | how `gool` reaches its WireGuard hop: `auto`, `off`, countries or `/96` prefixes |

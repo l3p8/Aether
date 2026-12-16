@@ -22,7 +22,6 @@ use crate::tls::{self, TlsParams};
 use crate::upstream::Upstream;
 
 const H2_STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
-const OUTER_STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MIGRATE_TIMEOUT: Duration = Duration::from_secs(10);
 const MIGRATE_TRY: Duration = Duration::from_millis(1600);
@@ -101,18 +100,16 @@ fn spawn_direct_reader(
 
 #[derive(Debug, thiserror::Error)]
 pub enum HandoffError {
-    #[error("--handshake-via: {0} is neither a two-letter region such as DE nor a socks5:// or http:// proxy")]
+    #[error("--handshake-via: {0} is neither a socks5:// nor an http:// proxy")]
     BadValue(String),
     #[error("--handshake-via: the proxy URL could not be read")]
     BadProxy,
-    #[error("--handshake-via hands an HTTP/3 connection over to this line, so it does not work with --h2, --tor-reverse or --psiphon-reverse")]
+    #[error("--handshake-via hands an HTTP/3 connection over to this line, so it does not work with --h2")]
     NeedsHttp3,
     #[error("--handshake-via hands an HTTP/3 connection over to this line, and {0} has none; use it with --masque, --gool or --mim")]
     NoHttp3Hop(String),
     #[error("--handshake-via with a proxy does not combine with --upstream, which the helper would be dialled around")]
     ProxyWithUpstream,
-    #[error("--handshake-via with a region starts psiphon there: {0}")]
-    NoPsiphon(String),
     #[error("--handshake-via needs an IPv4 gateway, and {0} is IPv6")]
     Ipv6Peer(SocketAddr),
     #[error("--handshake-via needs IPv4 gateways, so it does not work with -6")]
@@ -120,17 +117,11 @@ pub enum HandoffError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Via {
-    Region(String),
-    Proxy(String),
-}
+pub(crate) struct Via(String);
 
 impl std::fmt::Display for Via {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Via::Region(code) => f.write_str(code),
-            Via::Proxy(_) => f.write_str("the proxy"),
-        }
+        f.write_str("the proxy")
     }
 }
 
@@ -139,11 +130,8 @@ fn parse(value: &str) -> std::result::Result<Option<Via>, HandoffError> {
     if value.is_empty() {
         return Ok(None);
     }
-    if value.len() == 2 && value.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Ok(Some(Via::Region(value.to_ascii_uppercase())));
-    }
     if Upstream::parse(value).is_ok() {
-        return Ok(Some(Via::Proxy(value.to_string())));
+        return Ok(Some(Via(value.to_string())));
     }
     if value.contains("://") || value.contains('@') {
         return Err(HandoffError::BadProxy);
@@ -166,35 +154,22 @@ pub(crate) fn takes(peer: &SocketAddr) -> bool {
 }
 
 pub(crate) fn startup_budget(default: Duration) -> Duration {
-    let helper = match via() {
-        Some(Via::Region(_)) => crate::psiphon::ready_timeout(),
-        Some(Via::Proxy(_)) => Duration::ZERO,
-        None => return default,
-    };
-    default.max(helper + BOOTSTRAP_BUDGET) + backoff()
+    if via().is_none() {
+        return default;
+    }
+    default.max(BOOTSTRAP_BUDGET) + backoff()
 }
 
 pub(crate) fn check_setting() -> Result<()> {
-    let Some(via) = parse(&crate::settings::var("AETHER_HANDSHAKE_VIA").unwrap_or_default())?
+    let Some(_via) = parse(&crate::settings::var("AETHER_HANDSHAKE_VIA").unwrap_or_default())?
     else {
         return Ok(());
     };
     if masque_h2::enabled() {
         return Err(HandoffError::NeedsHttp3.into());
     }
-    match &via {
-        Via::Proxy(_) if crate::upstream::configured().is_some() => {
-            return Err(HandoffError::ProxyWithUpstream.into());
-        }
-        Via::Region(_) if crate::psiphon::binary().is_none() => {
-            return Err(HandoffError::NoPsiphon(crate::psiphon::install_hint()).into());
-        }
-        Via::Region(code)
-            if crate::settings::var("AETHER_EXIT_LOC").is_err() && !crate::nat64::named()? =>
-        {
-            crate::settings::set("AETHER_EXIT_LOC", code);
-        }
-        _ => {}
+    if crate::upstream::configured().is_some() {
+        return Err(HandoffError::ProxyWithUpstream.into());
     }
     let named = crate::settings::var("AETHER_PEER")
         .ok()
@@ -221,55 +196,7 @@ pub(crate) fn check_protocol(label: &str, carries_masque: bool) -> Result<()> {
     if !carries_masque {
         return Err(HandoffError::NoHttp3Hop(label.to_string()).into());
     }
-    if crate::tor::mode() == crate::tor::Mode::Reverse
-        || crate::psiphon::mode() == crate::psiphon::Mode::Reverse
-    {
-        return Err(HandoffError::NeedsHttp3.into());
-    }
     Ok(())
-}
-
-struct Helper {
-    upstream: Upstream,
-    psiphon: crate::psiphon::Running,
-    carrier: Option<Carrier>,
-}
-
-impl Helper {
-    fn alive(&mut self) -> bool {
-        self.psiphon.alive()
-            && self
-                .carrier
-                .as_ref()
-                .is_none_or(|carrier| !carrier.tunnel.is_finished())
-    }
-}
-
-struct Carrier {
-    url: String,
-    tunnel: tokio::task::AbortHandle,
-    _ctrl: mpsc::Sender<Control>,
-    _tasks: crate::relay::TaskGuard,
-}
-
-fn helper_slot() -> &'static tokio::sync::Mutex<Option<Helper>> {
-    static SLOT: std::sync::OnceLock<tokio::sync::Mutex<Option<Helper>>> =
-        std::sync::OnceLock::new();
-    SLOT.get_or_init(|| tokio::sync::Mutex::new(None))
-}
-
-pub(crate) struct Session(());
-
-pub(crate) fn session() -> Session {
-    Session(())
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        if let Ok(mut held) = helper_slot().try_lock() {
-            held.take();
-        }
-    }
 }
 
 static FAILURES: AtomicU32 = AtomicU32::new(0);
@@ -286,7 +213,6 @@ pub(crate) async fn exit_refused() {
     if via().is_some() {
         let before = BEFORE_THE_MOVE.load(Ordering::Relaxed);
         FAILURES.store(before.saturating_add(1), Ordering::Relaxed);
-        helper_slot().lock().await.take();
     }
 }
 
@@ -304,7 +230,7 @@ async fn wait_before_retry(via: &Via) {
     }
     if FAILURES.load(Ordering::Relaxed) == 2 {
         log::warn!(
-            "[-] [handoff] two tries through {via} came to nothing; the helper may reach another Cloudflare node than this line does, or leave from another country than asked, and another region may work"
+            "[-] [handoff] two tries through {via} came to nothing; the helper may reach another Cloudflare node than this line does"
         );
     }
     log::info!("[*] [handoff] trying again in {}s", wait.as_secs());
@@ -463,140 +389,8 @@ impl Drop for BootstrapH2 {
     }
 }
 
-async fn open_carrier(cfg: &TunnelConfig) -> Result<Carrier> {
-    let mut tasks = crate::relay::TaskGuard::new();
-    let (chans, internals) = quic::channels();
-    let quic::Channels {
-        outbound_tx,
-        inbound_rx,
-        ctrl_tx,
-    } = chans;
-    let (outer_ready_tx, outer_ready_rx) = oneshot::channel();
-    let outer_cfg = TunnelConfig {
-        peer: cfg.peer,
-        sni: cfg.sni.clone(),
-        authority: cfg.authority.clone(),
-        path: cfg.path.clone(),
-        cert_pem: cfg.cert_pem.clone(),
-        key_pem: cfg.key_pem.clone(),
-        ech_config_list: cfg.ech_config_list.clone(),
-        noize: cfg.noize.clone(),
-        local_ipv4: cfg.local_ipv4,
-        quiet: true,
-        max_datagram: cfg.max_datagram,
-        opener: cfg.opener,
-    };
-    let stack = crate::netstack::spawn(
-        &format!("{}/32", cfg.local_ipv4),
-        "2606:4700:110::2/128",
-        1280,
-        inbound_rx,
-        outbound_tx,
-    )?;
-    let (addr_tx, mut addr_rx) = mpsc::channel::<AssignedAddr>(8);
-    let bridge_stack = stack.clone();
-    let addr_task = tokio::spawn(async move {
-        while let Some(a) = addr_rx.recv().await {
-            match a.ip {
-                IpAddr::V4(v4) => {
-                    let _ = bridge_stack.set_addrs(Some((v4, a.prefix)), None).await;
-                }
-                IpAddr::V6(v6) => {
-                    let _ = bridge_stack.set_addrs(None, Some((v6, a.prefix))).await;
-                }
-            }
-        }
-    });
-    tasks.push(addr_task.abort_handle());
-    let outer_task = tokio::spawn(quic::run(
-        outer_cfg,
-        internals,
-        Some(addr_tx),
-        Some(outer_ready_tx),
-    ));
-    let tunnel = outer_task.abort_handle();
-    tasks.push(outer_task.abort_handle());
-    tokio::time::timeout(OUTER_STARTUP_TIMEOUT, outer_ready_rx)
-        .await
-        .map_err(|_| {
-            AetherError::Masque(format!(
-                "handoff: the tunnel to {} that psiphon would start through timed out",
-                cfg.peer
-            ))
-        })?
-        .map_err(|_| {
-            AetherError::Masque(format!(
-                "handoff: the tunnel to {} that psiphon would start through carried no data",
-                cfg.peer
-            ))
-        })?;
-    let listener = crate::socks::bind_listener(
-        "handoff socks5",
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        "--handshake-via",
-    )
-    .await?;
-    let outer_addr = listener.local_addr()?;
-    let socks_task = tokio::spawn(async move {
-        let _ = crate::socks::serve_own(listener, stack).await;
-    });
-    tasks.push(socks_task.abort_handle());
-    Ok(Carrier {
-        url: format!("socks5://{outer_addr}"),
-        tunnel,
-        _ctrl: ctrl_tx,
-        _tasks: tasks,
-    })
-}
-
-async fn open_region_helper(cfg: &TunnelConfig, region: &str) -> Result<Helper> {
-    let (psiphon_upstream, carrier) = match crate::upstream::configured() {
-        Some(existing) => (Some(existing.psiphon_url()), None),
-        None => match open_carrier(cfg).await {
-            Ok(carrier) => (Some(carrier.url.clone()), Some(carrier)),
-            Err(error) => {
-                log::warn!("[-] {error}; psiphon starts straight from this line instead");
-                (None, None)
-            }
-        },
-    };
-
-    let base = crate::settings::var("AETHER_CONFIG").unwrap_or_else(|_| "aether.toml".to_string());
-    let state = crate::psiphon::state_dir(&base).join("handshake");
-    log::info!("[*] [handoff] starting psiphon in {region} for the handshake");
-    let running = crate::psiphon::start_for_region(&state, psiphon_upstream, region).await?;
-    let address = crate::socks::dialable(running.socks);
-    let upstream = Upstream::parse(&format!("socks5://{address}"))?;
-    log::info!("[+] [handoff] psiphon in {region} is up on {address}");
-    Ok(Helper {
-        upstream,
-        psiphon: running,
-        carrier,
-    })
-}
-
-async fn helper_upstream(cfg: &TunnelConfig, via: &Via) -> Result<Upstream> {
-    match via {
-        Via::Proxy(raw) => Upstream::parse(raw),
-        Via::Region(region) => {
-            let mut held = helper_slot().lock().await;
-            if let Some(helper) = held.as_mut() {
-                if helper.alive() {
-                    return Ok(helper.upstream.clone());
-                }
-                log::warn!("[-] [handoff] psiphon in {region} is gone; starting another");
-                held.take();
-            }
-            let helper = open_region_helper(cfg, region).await?;
-            let upstream = helper.upstream.clone();
-            *held = Some(helper);
-            Ok(upstream)
-        }
-    }
-}
-
 async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2> {
-    let upstream = helper_upstream(cfg, via).await?;
+    let upstream = Upstream::parse(&via.0)?;
     let fallback: IpAddr = "162.159.199.2".parse().expect("a static edge");
     let mut candidates: Vec<SocketAddr> = LAST_BOOTSTRAP.lock().iter().copied().collect();
     for port in [443u16, 8443, 4443, 8095] {
@@ -655,9 +449,6 @@ async fn open_bootstrap_h2(cfg: &TunnelConfig, via: &Via) -> Result<BootstrapH2>
         if idx == 0 {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-    }
-    if matches!(via, Via::Region(_)) {
-        helper_slot().lock().await.take();
     }
     Err(last_err)
 }

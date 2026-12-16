@@ -103,10 +103,6 @@ impl Listeners {
         })
     }
 
-    pub(crate) fn into_socks(self) -> tokio::net::TcpListener {
-        self.socks
-    }
-
     async fn serve(&self, stack: &netstack::StackHandle) -> std::convert::Infallible {
         let http = async {
             match &self.http {
@@ -275,6 +271,24 @@ mod tests {
         const { assert!(H3_MAX_TUNNEL_MTU >= TUNNEL_MTU) };
     }
 
+    async fn socks5_answers(address: SocketAddr) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(mut sock) = tokio::net::TcpStream::connect(address).await else {
+            return false;
+        };
+        if sock.write_all(&[5, 1, 0]).await.is_err() {
+            return false;
+        }
+        let mut reply = [0u8; 2];
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sock.read_exact(&mut reply),
+        )
+        .await;
+        matches!(read, Ok(Ok(_))) && reply == [5, 0]
+    }
+
     async fn http_answers(address: SocketAddr) -> bool {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -325,7 +339,7 @@ mod tests {
                 never = listeners.serve(&stack) => match never {},
                 () = async {
                     assert!(
-                        socks::answers(socks_at, std::time::Duration::from_secs(2)).await,
+                        socks5_answers(socks_at).await,
                         "tunnel {tunnel}: the socks5 server"
                     );
                     assert!(http_answers(http_at).await, "tunnel {tunnel}: the http proxy");
@@ -333,32 +347,9 @@ mod tests {
             }
             assert!(std::net::TcpListener::bind(socks_at).is_err());
             assert!(std::net::TcpListener::bind(http_at).is_err());
-            assert!(!socks::answers(socks_at, std::time::Duration::from_millis(300)).await);
+            assert!(!socks5_answers(socks_at).await);
         }
         assert!(breaks.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn tor_or_psiphon_alone_keeps_the_socks5_listener_and_frees_the_http_proxy() {
-        let (broken, _breaks) = tokio::sync::mpsc::unbounded_channel::<AetherError>();
-        let listeners = Listeners {
-            socks: socks::bind_listener("socks5", "127.0.0.1:0".parse().unwrap(), "--bind")
-                .await
-                .unwrap(),
-            http: Some(
-                socks::bind_listener("http proxy", "127.0.0.1:0".parse().unwrap(), "--http-proxy")
-                    .await
-                    .unwrap(),
-            ),
-            broken,
-        };
-        let socks_at = listeners.socks.local_addr().unwrap();
-        let http_at = listeners.http.as_ref().unwrap().local_addr().unwrap();
-
-        let socks = listeners.into_socks();
-        assert_eq!(socks.local_addr().unwrap(), socks_at);
-        assert!(std::net::TcpListener::bind(socks_at).is_err());
-        assert!(std::net::TcpListener::bind(http_at).is_ok());
     }
 
     const SOON: std::time::Duration = std::time::Duration::from_secs(10);
