@@ -1,6 +1,7 @@
 # AGENTS.md
 
-Machine-oriented notes. Terse by design; not prose.
+Machine-oriented notes. Terse by design; not prose. Lives in `ai/` next to
+`ai/repurge.sh`, the script that re-applies the purge after a merge of upstream.
 
 ## Layout
 
@@ -58,6 +59,31 @@ Commits on `main`: `cfd97e0` (purge), `e93fd0e` (ci trim).
 - `aether.sh` `detect_arch` still maps `armv7l|armv8l|arm` → `aether-android-armv7.tar.gz` and `x86_64|amd64` → `aether-android-x86_64.tar.gz`; neither is built now, so those installs fail on the missing asset.
 - `aether.sh` `REPO="CluvexStudio/Aether"` — the one-line installer reads releases from upstream, not `l3p8/Aether`.
 - Release matrix no longer builds macOS, Windows, linux arm64/armv7 or musl.
+
+## Re-syncing with upstream (`CluvexStudio/Aether`)
+
+This repo is a fork. Upstream keeps the Tor/Psiphon subsystem this one does not,
+so every merge has to re-apply the purge.
+
+```sh
+git fetch upstream --tags
+git merge upstream/main
+ai/repurge.sh --check   # report only
+ai/repurge.sh           # apply the mechanical parts, exit 1 while leftovers remain
+```
+
+`ai/repurge.sh` deletes the known files, drops the module declarations, the
+cargo feature and its optional-only dependencies, the cli flag arms and the
+`AETHER_TOR*`/`AETHER_PSIPHON*` usage rows, and the error variants of the
+deleted modules. It leaves the semantic leftovers — new call sites, new flags,
+new docs sections — listed per file, for a person or an agent to remove.
+
+Resolve by class: deleted-by-us files stay deleted; `Cargo.toml` takes upstream's
+version bump without the `tor` feature; the workflows, `Dockerfile`, `.dockerignore`,
+`.gitignore`, `aether.sh` and `third-party-notices.py` keep this repo's rewritten
+form and take only the upstream changes that are not about tor/psiphon; shared
+Rust and docs take upstream's text and lose the tor/psiphon parts again.
+Never take upstream's `--features tor` or its pt/psiphon build steps.
 
 ## Verification of that change
 
