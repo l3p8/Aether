@@ -49,6 +49,7 @@ jobs:
 
       - name: Collect licenses
         run: |
+          mkdir -p LICENSES
           cp ../LICENSE LICENSES/aether-LICENSE.txt
           python3 ../third-party-notices.py --target x86_64-unknown-linux-gnu --output LICENSES/THIRD-PARTY-NOTICES.txt
 
@@ -117,6 +118,7 @@ jobs:
 
       - name: Collect licenses
         run: |
+          mkdir -p LICENSES
           cp ../LICENSE LICENSES/aether-LICENSE.txt
           python3 ../third-party-notices.py --target aarch64-linux-android --output LICENSES/THIRD-PARTY-NOTICES.txt
 
