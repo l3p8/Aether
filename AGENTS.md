@@ -1,7 +1,7 @@
 # AGENTS.md
 
-Machine-oriented notes. Terse by design; not prose. Lives in `ai/` next to
-`ai/repurge.sh`, the script that re-applies the purge after a merge of upstream.
+Machine-oriented notes. Terse by design; not prose. The script that re-applies
+the purge after a merge of upstream is `ai/repurge.sh`.
 
 ## Layout
 

@@ -16,6 +16,9 @@
 # The script exits non-zero while any of them remain, so it can gate a merge.
 #
 # Idempotent: a second run changes nothing.
+#
+# The purge itself, and what each merge has to resolve, is written down in
+# AGENTS.md at the repo root.
 
 set -euo pipefail
 
