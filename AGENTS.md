@@ -6,6 +6,10 @@ the purge after a merge of upstream is `ai/repurge.sh`.
 ## Layout
 
 - rust crate: `aether/` (own cargo workspace; repo root has no Cargo.toml)
+- consumed as a git submodule by `l3p8/PattNG`, an Android app forked from
+  2dust/v2rayNG, which builds `libaether.so` for arm64-v8a from it and pins a
+  commit of this repo. A change here that the app depends on needs a matching
+  change there; `PattNG/AGENTS.md` records what the app side carries.
 - `quiche/`: vendored, separate cargo workspace, path-dep of `aether` — do not edit
 - `third-party-notices.py`: writes `LICENSES/THIRD-PARTY-NOTICES.txt` per target
 
